@@ -39,6 +39,13 @@ class UserUpdate(BaseModel):
     is_active: Optional[bool] = None
     password: Optional[str] = None
 
+    @field_validator("password")
+    @classmethod
+    def validate_password(cls, v: Optional[str]) -> Optional[str]:
+        if v is not None and len(v) < 8:
+            raise ValueError("password must be at least 8 characters")
+        return v
+
 
 class UserRead(UserBase):
     model_config = ConfigDict(from_attributes=True)
@@ -65,6 +72,50 @@ class TokenPayload(BaseModel):
     sub: str
     type: str
     exp: datetime
+
+
+class OnboardRequest(BaseModel):
+    """Registration with new organization and team creation."""
+    name: str
+    email: EmailStr
+    password: str
+    organization_name: str
+    team_name: str
+    timezone: str = "UTC"
+
+    @field_validator("password")
+    @classmethod
+    def validate_password(cls, v: str) -> str:
+        if len(v) < 8:
+            raise ValueError("password must be at least 8 characters")
+        return v
+
+    @field_validator("organization_name", "team_name")
+    @classmethod
+    def validate_names(cls, v: str) -> str:
+        if len(v.strip()) < 2:
+            raise ValueError("must be at least 2 characters")
+        return v.strip()
+
+    @field_validator("timezone")
+    @classmethod
+    def validate_timezone(cls, v: str) -> str:
+        from zoneinfo import available_timezones
+        if v not in available_timezones() and v != "UTC":
+            raise ValueError(
+                f"Invalid timezone: '{v}'. Must be a valid IANA timezone (e.g., 'UTC', 'America/New_York')"
+            )
+        return v
+
+
+class OnboardResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    user: UserRead
+    organization_id: int
+    organization_name: str
+    team_id: int
+    team_name: str
 
 
 class ForgotPasswordRequest(BaseModel):

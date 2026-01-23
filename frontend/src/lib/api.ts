@@ -99,6 +99,24 @@ class ApiClient {
     return data;
   }
 
+  async onboard(data: {
+    name: string;
+    email: string;
+    password: string;
+    organization_name: string;
+    team_name: string;
+    timezone?: string;
+  }): Promise<{
+    user: User;
+    organization_id: number;
+    organization_name: string;
+    team_id: number;
+    team_name: string;
+  }> {
+    const { data: result } = await this.client.post('/auth/onboard', data);
+    return result;
+  }
+
   async logout(): Promise<void> {
     await this.client.post('/auth/logout');
     this.clearToken();

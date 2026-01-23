@@ -1,9 +1,13 @@
+import logging
 import secrets
+from collections import defaultdict
 from datetime import datetime, timedelta, timezone
-from typing import Dict
+from typing import Dict, List, Tuple
 
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, HTTPException, Request, status
 from sqlalchemy import select
+
+logger = logging.getLogger(__name__)
 
 from app.api.deps import DBSession, CurrentUser
 from app.core.config import settings
@@ -14,9 +18,13 @@ from app.core.security import (
     get_password_hash,
     verify_password,
 )
+from app.models.organization import Organization
+from app.models.team import Team
 from app.models.user import User
 from app.schemas.user import (
     ForgotPasswordRequest,
+    OnboardRequest,
+    OnboardResponse,
     ResetPasswordRequest,
     Token,
     UserCreate,
@@ -27,12 +35,58 @@ from app.schemas.user import (
 router = APIRouter()
 
 
+class _IPRateLimiter:
+    """Simple in-memory rate limiter keyed by IP address."""
+
+    def __init__(self, max_requests: int, window_seconds: int):
+        self.max_requests = max_requests
+        self.window_seconds = window_seconds
+        self._requests: Dict[str, List[datetime]] = defaultdict(list)
+
+    def check(self, ip: str) -> None:
+        now = datetime.utcnow()
+        cutoff = now - timedelta(seconds=self.window_seconds)
+        self._requests[ip] = [ts for ts in self._requests[ip] if ts > cutoff]
+        if len(self._requests[ip]) >= self.max_requests:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Too many requests. Please try again later.",
+            )
+        self._requests[ip].append(now)
+
+
+# Rate limiters: login=10/min, register/onboard=5/hour, forgot-password=3/hour
+_login_limiter = _IPRateLimiter(max_requests=10, window_seconds=60)
+_register_limiter = _IPRateLimiter(max_requests=5, window_seconds=3600)
+_forgot_limiter = _IPRateLimiter(max_requests=3, window_seconds=3600)
+
+
+def _get_client_ip(request: Request) -> str:
+    """Get the client IP from the request."""
+    forwarded = request.headers.get("X-Forwarded-For")
+    if forwarded:
+        return forwarded.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
 @router.post("/register", response_model=UserRead, status_code=status.HTTP_201_CREATED)
 async def register(
+    request: Request,
     db: DBSession,
     user_in: UserCreate,
 ) -> User:
-    """Register a new user."""
+    """Register a new user into an existing team."""
+    _register_limiter.check(_get_client_ip(request))
+
+    # Validate team exists
+    team_result = await db.execute(select(Team).where(Team.id == user_in.team_id))
+    team = team_result.scalar_one_or_none()
+    if not team:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Team not found",
+        )
+
     # Check if user already exists
     result = await db.execute(select(User).where(User.email == user_in.email))
     existing_user = result.scalar_one_or_none()
@@ -42,13 +96,13 @@ async def register(
             detail="Email already registered",
         )
 
-    # Create new user
+    # New users joining an existing team are always members
     user = User(
         team_id=user_in.team_id,
         email=user_in.email,
         name=user_in.name,
         hashed_password=get_password_hash(user_in.password),
-        role=user_in.role,
+        role="member",
         avatar_url=user_in.avatar_url,
     )
     db.add(user)
@@ -57,12 +111,84 @@ async def register(
     return user
 
 
+@router.post("/onboard", response_model=OnboardResponse, status_code=status.HTTP_201_CREATED)
+async def onboard(
+    request: Request,
+    db: DBSession,
+    data: OnboardRequest,
+) -> Dict:
+    """Register a new user with a new organization and team.
+
+    This is the primary registration flow for new users. It creates an
+    organization, a team within it, and the user as admin of that team
+    in a single transaction.
+    """
+    _register_limiter.check(_get_client_ip(request))
+
+    # Check if email already exists
+    result = await db.execute(select(User).where(User.email == data.email))
+    if result.scalar_one_or_none():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Email already registered",
+        )
+
+    try:
+        # Create organization
+        org = Organization(
+            name=data.organization_name,
+            timezone=data.timezone,
+        )
+        db.add(org)
+        await db.flush()
+
+        # Create team
+        team = Team(
+            organization_id=org.id,
+            name=data.team_name,
+        )
+        db.add(team)
+        await db.flush()
+
+        # Create user as admin
+        user = User(
+            team_id=team.id,
+            email=data.email,
+            name=data.name,
+            hashed_password=get_password_hash(data.password),
+            role="admin",
+            is_active=True,
+        )
+        db.add(user)
+        await db.commit()
+        await db.refresh(user)
+
+        return {
+            "user": user,
+            "organization_id": org.id,
+            "organization_name": org.name,
+            "team_id": team.id,
+            "team_name": team.name,
+        }
+    except HTTPException:
+        raise
+    except Exception:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to create account. Please try again.",
+        )
+
+
 @router.post("/login", response_model=Token)
 async def login(
+    request: Request,
     db: DBSession,
     credentials: UserLogin,
 ) -> Token:
     """Login and get access token."""
+    _login_limiter.check(_get_client_ip(request))
+
     result = await db.execute(select(User).where(User.email == credentials.email))
     user = result.scalar_one_or_none()
 
@@ -131,11 +257,14 @@ async def logout(
 
 @router.post("/forgot-password")
 async def forgot_password(
+    request: Request,
     db: DBSession,
-    request: ForgotPasswordRequest,
+    forgot_data: ForgotPasswordRequest,
 ) -> Dict[str, str]:
     """Request a password reset token."""
-    result = await db.execute(select(User).where(User.email == request.email))
+    _forgot_limiter.check(_get_client_ip(request))
+
+    result = await db.execute(select(User).where(User.email == forgot_data.email))
     user = result.scalar_one_or_none()
 
     # Always return success to avoid email enumeration

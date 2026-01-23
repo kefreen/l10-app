@@ -14,8 +14,9 @@ interface RegisterData {
   name: string;
   email: string;
   password: string;
-  team_id?: number;
-  role?: string;
+  organization_name: string;
+  team_name: string;
+  timezone?: string;
 }
 
 interface AuthState {
@@ -70,12 +71,13 @@ export function useAuth() {
 
   const register = async (data: RegisterData): Promise<{ success: boolean; error?: string }> => {
     try {
-      await api.register({
+      await api.onboard({
         name: data.name,
         email: data.email,
         password: data.password,
-        team_id: data.team_id || 1,
-        role: data.role || 'member',
+        organization_name: data.organization_name,
+        team_name: data.team_name,
+        timezone: data.timezone,
       });
       return { success: true };
     } catch (error: unknown) {

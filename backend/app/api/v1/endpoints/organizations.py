@@ -2,9 +2,9 @@ from typing import List
 
 from fastapi import APIRouter, HTTPException, status
 from sqlalchemy import select
-from sqlalchemy.orm import selectinload
 
 from app.api.deps import AdminUser, CurrentUser, DBSession
+from app.core.authorization import check_org_access, get_user_org_id
 from app.models.organization import Organization
 from app.schemas.organization import (
     OrganizationCreate,
@@ -22,14 +22,16 @@ async def list_organizations(
     skip: int = 0,
     limit: int = 100,
 ) -> List[Organization]:
-    """List all organizations (accessible based on user's team)."""
-    # Get user's organization through their team
-    result = await db.execute(
-        select(Organization)
-        .where(Organization.is_active == True)
-        .offset(skip)
-        .limit(limit)
-    )
+    """List organizations accessible to the current user (own organization only)."""
+    user_org_id = get_user_org_id(current_user)
+
+    query = select(Organization).where(Organization.is_active == True)
+
+    if user_org_id:
+        query = query.where(Organization.id == user_org_id)
+
+    query = query.offset(skip).limit(limit)
+    result = await db.execute(query)
     return list(result.scalars().all())
 
 
@@ -53,7 +55,9 @@ async def get_organization(
     current_user: CurrentUser,
     org_id: int,
 ) -> Organization:
-    """Get organization by ID."""
+    """Get organization by ID (must be user's own organization)."""
+    check_org_access(current_user, org_id, "access")
+
     result = await db.execute(
         select(Organization).where(Organization.id == org_id)
     )
@@ -73,7 +77,9 @@ async def update_organization(
     org_id: int,
     org_in: OrganizationUpdate,
 ) -> Organization:
-    """Update organization (admin only)."""
+    """Update organization (admin only, must be user's own organization)."""
+    check_org_access(current_user, org_id, "modify")
+
     result = await db.execute(
         select(Organization).where(Organization.id == org_id)
     )
@@ -99,7 +105,9 @@ async def delete_organization(
     current_user: AdminUser,
     org_id: int,
 ) -> None:
-    """Delete organization (admin only)."""
+    """Delete organization (admin only, must be user's own organization)."""
+    check_org_access(current_user, org_id, "delete")
+
     result = await db.execute(
         select(Organization).where(Organization.id == org_id)
     )

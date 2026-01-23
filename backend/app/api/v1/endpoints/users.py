@@ -2,9 +2,12 @@ from typing import List, Optional
 
 from fastapi import APIRouter, HTTPException, status
 from sqlalchemy import select
+from sqlalchemy.orm import selectinload
 
 from app.api.deps import AdminUser, CurrentUser, DBSession
+from app.core.authorization import check_org_access, get_user_org_id
 from app.core.security import get_password_hash
+from app.models.team import Team
 from app.models.user import User
 from app.schemas.user import UserCreate, UserRead, UserUpdate
 
@@ -19,12 +22,32 @@ async def list_users(
     skip: int = 0,
     limit: int = 100,
 ) -> List[User]:
-    """List users, optionally filtered by team."""
-    query = select(User).where(User.is_active == True)
-    if team_id:
-        query = query.where(User.team_id == team_id)
-    query = query.offset(skip).limit(limit)
+    """List users within the current user's organization."""
+    user_org_id = get_user_org_id(current_user)
 
+    query = select(User).where(User.is_active == True)
+
+    if team_id:
+        # Validate the team belongs to user's org
+        team_result = await db.execute(select(Team).where(Team.id == team_id))
+        team = team_result.scalar_one_or_none()
+        if not team:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Team not found",
+            )
+        check_org_access(current_user, team.organization_id, "list users in")
+        query = query.where(User.team_id == team_id)
+    elif user_org_id:
+        # Scope to user's organization teams
+        org_teams = await db.execute(
+            select(Team.id).where(Team.organization_id == user_org_id)
+        )
+        team_ids = [t[0] for t in org_teams.all()]
+        if team_ids:
+            query = query.where(User.team_id.in_(team_ids))
+
+    query = query.offset(skip).limit(limit)
     result = await db.execute(query)
     return list(result.scalars().all())
 
@@ -35,7 +58,18 @@ async def create_user(
     current_user: AdminUser,
     user_in: UserCreate,
 ) -> User:
-    """Create a new user (admin only)."""
+    """Create a new user (admin only, team must exist and be in same org)."""
+    # Validate team exists
+    team_result = await db.execute(select(Team).where(Team.id == user_in.team_id))
+    team = team_result.scalar_one_or_none()
+    if not team:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Team not found",
+        )
+
+    check_org_access(current_user, team.organization_id, "create users in")
+
     # Check if email already exists
     result = await db.execute(select(User).where(User.email == user_in.email))
     if result.scalar_one_or_none():
@@ -64,14 +98,20 @@ async def get_user(
     current_user: CurrentUser,
     user_id: int,
 ) -> User:
-    """Get user by ID."""
-    result = await db.execute(select(User).where(User.id == user_id))
+    """Get user by ID (must be in same organization)."""
+    result = await db.execute(
+        select(User).options(selectinload(User.team)).where(User.id == user_id)
+    )
     user = result.scalar_one_or_none()
     if not user:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="User not found",
         )
+
+    target_org_id = user.team.organization_id if user.team else None
+    check_org_access(current_user, target_org_id, "access")
+
     return user
 
 
@@ -82,8 +122,10 @@ async def update_user(
     user_id: int,
     user_in: UserUpdate,
 ) -> User:
-    """Update user (users can update themselves, admins can update anyone)."""
-    result = await db.execute(select(User).where(User.id == user_id))
+    """Update user (users can update themselves, admins can update org members)."""
+    result = await db.execute(
+        select(User).options(selectinload(User.team)).where(User.id == user_id)
+    )
     user = result.scalar_one_or_none()
     if not user:
         raise HTTPException(
@@ -91,12 +133,15 @@ async def update_user(
             detail="User not found",
         )
 
-    # Check permissions
-    if current_user.id != user_id and current_user.role != "admin":
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Insufficient permissions",
-        )
+    # Check permissions: self-update or admin of same org
+    if current_user.id != user_id:
+        if current_user.role != "admin":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Insufficient permissions",
+            )
+        target_org_id = user.team.organization_id if user.team else None
+        check_org_access(current_user, target_org_id, "modify users in")
 
     # Non-admins cannot change their own role
     if current_user.role != "admin" and user_in.role is not None:
@@ -125,8 +170,10 @@ async def delete_user(
     current_user: AdminUser,
     user_id: int,
 ) -> None:
-    """Delete user (admin only)."""
-    result = await db.execute(select(User).where(User.id == user_id))
+    """Delete user (admin only, must be in same organization)."""
+    result = await db.execute(
+        select(User).options(selectinload(User.team)).where(User.id == user_id)
+    )
     user = result.scalar_one_or_none()
     if not user:
         raise HTTPException(
@@ -140,6 +187,9 @@ async def delete_user(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Cannot delete yourself",
         )
+
+    target_org_id = user.team.organization_id if user.team else None
+    check_org_access(current_user, target_org_id, "delete users in")
 
     await db.delete(user)
     await db.commit()

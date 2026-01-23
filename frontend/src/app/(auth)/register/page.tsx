@@ -12,6 +12,8 @@ interface FormErrors {
   email?: string;
   password?: string;
   confirmPassword?: string;
+  organizationName?: string;
+  teamName?: string;
   terms?: string;
   general?: string;
 }
@@ -42,6 +44,8 @@ export default function RegisterPage() {
     email: '',
     password: '',
     confirmPassword: '',
+    organizationName: '',
+    teamName: '',
   });
 
   // Redirect authenticated users to dashboard
@@ -100,6 +104,20 @@ export default function RegisterPage() {
       newErrors.email = 'Please enter a valid email address';
     }
 
+    // Organization name validation
+    if (!formData.organizationName.trim()) {
+      newErrors.organizationName = 'Organization name is required';
+    } else if (formData.organizationName.trim().length < 2) {
+      newErrors.organizationName = 'Organization name must be at least 2 characters';
+    }
+
+    // Team name validation
+    if (!formData.teamName.trim()) {
+      newErrors.teamName = 'Team name is required';
+    } else if (formData.teamName.trim().length < 2) {
+      newErrors.teamName = 'Team name must be at least 2 characters';
+    }
+
     // Password validation
     if (!formData.password) {
       newErrors.password = 'Password is required';
@@ -138,6 +156,8 @@ export default function RegisterPage() {
         name: formData.name.trim(),
         email: formData.email,
         password: formData.password,
+        organization_name: formData.organizationName.trim(),
+        team_name: formData.teamName.trim(),
       });
 
       if (result.success) {
@@ -253,6 +273,56 @@ export default function RegisterPage() {
               {errors.email && (
                 <p id="email-error" className="mt-1 text-sm text-danger-600">
                   {errors.email}
+                </p>
+              )}
+            </div>
+
+            {/* Organization name field */}
+            <div>
+              <label htmlFor="organizationName" className="block text-sm font-medium text-gray-700">
+                Organization name
+              </label>
+              <input
+                id="organizationName"
+                name="organizationName"
+                type="text"
+                required
+                aria-invalid={!!errors.organizationName}
+                aria-describedby={errors.organizationName ? 'org-name-error' : undefined}
+                className={`input mt-1 ${errors.organizationName ? 'border-danger-500 focus:border-danger-500 focus:ring-danger-500' : ''}`}
+                placeholder="Acme Inc."
+                value={formData.organizationName}
+                onChange={(e) => handleInputChange('organizationName', e.target.value)}
+                disabled={isSubmitting}
+              />
+              {errors.organizationName && (
+                <p id="org-name-error" className="mt-1 text-sm text-danger-600">
+                  {errors.organizationName}
+                </p>
+              )}
+            </div>
+
+            {/* Team name field */}
+            <div>
+              <label htmlFor="teamName" className="block text-sm font-medium text-gray-700">
+                Team name
+              </label>
+              <input
+                id="teamName"
+                name="teamName"
+                type="text"
+                required
+                aria-invalid={!!errors.teamName}
+                aria-describedby={errors.teamName ? 'team-name-error' : undefined}
+                className={`input mt-1 ${errors.teamName ? 'border-danger-500 focus:border-danger-500 focus:ring-danger-500' : ''}`}
+                placeholder="Leadership Team"
+                value={formData.teamName}
+                onChange={(e) => handleInputChange('teamName', e.target.value)}
+                disabled={isSubmitting}
+              />
+              {errors.teamName && (
+                <p id="team-name-error" className="mt-1 text-sm text-danger-600">
+                  {errors.teamName}
                 </p>
               )}
             </div>
