@@ -1,9 +1,12 @@
+import secrets
+from datetime import datetime, timedelta, timezone
 from typing import Dict
 
 from fastapi import APIRouter, HTTPException, status
 from sqlalchemy import select
 
 from app.api.deps import DBSession, CurrentUser
+from app.core.config import settings
 from app.core.security import (
     create_access_token,
     create_refresh_token,
@@ -12,7 +15,14 @@ from app.core.security import (
     verify_password,
 )
 from app.models.user import User
-from app.schemas.user import Token, UserCreate, UserLogin, UserRead
+from app.schemas.user import (
+    ForgotPasswordRequest,
+    ResetPasswordRequest,
+    Token,
+    UserCreate,
+    UserLogin,
+    UserRead,
+)
 
 router = APIRouter()
 
@@ -117,6 +127,72 @@ async def logout(
     """Logout user (client should discard tokens)."""
     # In a real implementation, you might want to blacklist the token
     return {"message": "Successfully logged out"}
+
+
+@router.post("/forgot-password")
+async def forgot_password(
+    db: DBSession,
+    request: ForgotPasswordRequest,
+) -> Dict[str, str]:
+    """Request a password reset token."""
+    result = await db.execute(select(User).where(User.email == request.email))
+    user = result.scalar_one_or_none()
+
+    # Always return success to avoid email enumeration
+    if not user:
+        return {"message": "If an account with that email exists, a reset token has been generated."}
+
+    # Generate token and set expiration (1 hour)
+    token = secrets.token_urlsafe(32)
+    user.reset_token = token
+    user.reset_token_expires = datetime.now(timezone.utc) + timedelta(hours=1)
+    await db.commit()
+
+    response: Dict[str, str] = {
+        "message": "If an account with that email exists, a reset token has been generated."
+    }
+
+    # In debug mode, return the token directly (no email service configured)
+    if settings.DEBUG:
+        response["reset_token"] = token
+
+    return response
+
+
+@router.post("/reset-password")
+async def reset_password(
+    db: DBSession,
+    request: ResetPasswordRequest,
+) -> Dict[str, str]:
+    """Reset password using a valid reset token."""
+    result = await db.execute(
+        select(User).where(User.reset_token == request.token)
+    )
+    user = result.scalar_one_or_none()
+
+    if not user:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid or expired reset token",
+        )
+
+    if not user.reset_token_expires or user.reset_token_expires < datetime.now(timezone.utc):
+        # Clear expired token
+        user.reset_token = None
+        user.reset_token_expires = None
+        await db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid or expired reset token",
+        )
+
+    # Update password and clear token
+    user.hashed_password = get_password_hash(request.new_password)
+    user.reset_token = None
+    user.reset_token_expires = None
+    await db.commit()
+
+    return {"message": "Password has been reset successfully"}
 
 
 @router.get("/me", response_model=UserRead)

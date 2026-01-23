@@ -107,6 +107,22 @@ class ApiClient {
     return data;
   }
 
+  async forgotPassword(email: string): Promise<{ message: string; reset_token?: string }> {
+    const { data } = await this.client.post<{ message: string; reset_token?: string }>(
+      '/auth/forgot-password',
+      { email }
+    );
+    return data;
+  }
+
+  async resetPassword(token: string, newPassword: string): Promise<{ message: string }> {
+    const { data } = await this.client.post<{ message: string }>(
+      '/auth/reset-password',
+      { token, new_password: newPassword }
+    );
+    return data;
+  }
+
   // Organizations
   async getOrganizations(): Promise<Organization[]> {
     const { data } = await this.client.get<Organization[]>('/organizations');
