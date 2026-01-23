@@ -164,29 +164,53 @@ export default function AgentsPage() {
   const [isResetting, setIsResetting] = useState(false);
 
   const fetchData = async () => {
+    setIsLoading(true);
     try {
-      setIsLoading(true);
-      const [statusData, providersData, resultsData, statsData, configsData] = await Promise.all([
-        api.getAIStatus(),
+      // Critical data first
+      const statusData = await api.getAIStatus();
+      setAiStatus(statusData);
+
+      // Non-critical data with Promise.allSettled
+      const [providersResult, resultsResult, statsResult, configsResult] = await Promise.allSettled([
         api.getAIProviders(),
         api.getAgentObservabilityResults(20),
         api.getAgentObservabilityStats(),
-        api.getAgentConfigs().catch(() => [] as AgentConfigResponse[]),
+        api.getAgentConfigs(),
       ]);
-      setAiStatus(statusData);
-      setProviders(providersData);
-      setTestResults(resultsData.results);
-      setObservabilityStats(statsData);
-      if (!selectedProvider && providersData.default_provider) {
-        setSelectedProvider(providersData.default_provider);
+
+      if (providersResult.status === 'fulfilled') {
+        setProviders(providersResult.value);
+        if (!selectedProvider && providersResult.value.default_provider) {
+          setSelectedProvider(providersResult.value.default_provider);
+        }
       }
-      const configMap: Record<string, AgentConfigResponse> = {};
-      configsData.forEach((c) => {
-        configMap[c.agent_type] = c;
-      });
-      setAgentConfigs(configMap);
+
+      if (resultsResult.status === 'fulfilled') {
+        setTestResults(resultsResult.value.results);
+      }
+
+      if (statsResult.status === 'fulfilled') {
+        setObservabilityStats(statsResult.value);
+      }
+
+      if (configsResult.status === 'fulfilled') {
+        const configMap: Record<string, AgentConfigResponse> = {};
+        configsResult.value.forEach((c) => {
+          configMap[c.agent_type] = c;
+        });
+        setAgentConfigs(configMap);
+      }
+
+      // Notify user of partial failures
+      const failures = [providersResult, resultsResult, statsResult, configsResult].filter(
+        (r) => r.status === 'rejected'
+      );
+      if (failures.length > 0) {
+        console.error('Some data failed to load:', failures);
+        toast.error('Some data could not be loaded');
+      }
     } catch (err) {
-      console.error('Failed to fetch AI data:', err);
+      console.error('Failed to fetch AI status:', err);
       toast.error('Failed to load AI status');
     } finally {
       setIsLoading(false);
@@ -205,9 +229,7 @@ export default function AgentsPage() {
 
     setTestingAgent(agentId);
     try {
-      // Map 'followup' to 'suggestions' for the test API (which expects the old agent types)
-      const testAgentType = agentId === 'followup' ? 'suggestions' : agentId;
-      const result = await api.testAgent(testAgentType, selectedProvider);
+      const result = await api.testAgent(agentId, selectedProvider);
       setAgentTestResults((prev) => ({
         ...prev,
         [agentId]: {

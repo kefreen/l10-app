@@ -174,16 +174,33 @@ async def create_initial_data(db: AsyncSession) -> None:
 
 
 async def seed_agent_configs() -> None:
-    """Seed default agent configurations if none exist."""
+    """Seed default agent configurations if none exist.
+
+    Handles concurrent startup gracefully using per-record IntegrityError handling.
+    """
+    from sqlalchemy.exc import IntegrityError
+
     async with AsyncSessionLocal() as db:
         result = await db.execute(select(AgentConfig).limit(1))
         if result.scalar_one_or_none():
             logger.info("Agent configs already exist, skipping seed")
             return
 
+        seeded_count = 0
         for config_data in DEFAULT_AGENT_CONFIGS:
-            config = AgentConfig(**config_data)
-            db.add(config)
+            try:
+                config = AgentConfig(**config_data)
+                db.add(config)
+                await db.flush()
+                seeded_count += 1
+            except IntegrityError:
+                await db.rollback()
+                logger.debug(
+                    f"Agent config '{config_data['agent_type']}' already exists, skipping"
+                )
 
-        await db.commit()
-        logger.info(f"Seeded {len(DEFAULT_AGENT_CONFIGS)} default agent configs")
+        if seeded_count > 0:
+            await db.commit()
+            logger.info(f"Seeded {seeded_count} default agent configs")
+        else:
+            logger.info("All agent configs already present")

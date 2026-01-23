@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from abc import ABC, abstractmethod
 from datetime import datetime
@@ -12,6 +13,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+LLM_REQUEST_TIMEOUT = 60  # seconds
+
 
 class AIServiceUnavailableError(Exception):
     """Raised when AI service is not configured or unavailable."""
@@ -23,6 +26,7 @@ def create_chat_model(
     model: str,
     temperature: float = 0.7,
     max_tokens: int = 1024,
+    timeout: int = LLM_REQUEST_TIMEOUT,
 ):
     """Factory function to create a LangChain chat model based on provider."""
     if provider == "anthropic":
@@ -34,6 +38,8 @@ def create_chat_model(
             temperature=temperature,
             max_tokens=max_tokens,
             api_key=settings.ANTHROPIC_API_KEY,
+            timeout=float(timeout),
+            max_retries=2,
         )
     elif provider == "openai":
         if not settings.OPENAI_API_KEY:
@@ -44,6 +50,8 @@ def create_chat_model(
             temperature=temperature,
             max_tokens=max_tokens,
             api_key=settings.OPENAI_API_KEY,
+            timeout=float(timeout),
+            max_retries=2,
         )
     elif provider == "gemini":
         if not settings.GOOGLE_API_KEY:
@@ -54,6 +62,7 @@ def create_chat_model(
             temperature=temperature,
             max_output_tokens=max_tokens,
             google_api_key=settings.GOOGLE_API_KEY,
+            timeout=float(timeout),
         )
     else:
         logger.warning(f"Unknown provider: {provider}")
@@ -270,12 +279,35 @@ class BaseAgent(ABC):
                 SystemMessage(content=self.effective_system_prompt),
                 HumanMessage(content=full_message),
             ]
-            response = await self.llm.ainvoke(messages)
+            response = await asyncio.wait_for(
+                self.llm.ainvoke(messages),
+                timeout=LLM_REQUEST_TIMEOUT,
+            )
             return response.content
 
+        except asyncio.TimeoutError:
+            logger.error(
+                f"AI request timed out after {LLM_REQUEST_TIMEOUT}s: "
+                f"provider={self.provider}, model={self._model_name}"
+            )
+            return "AI service request timed out. Please try again."
+
         except Exception as e:
-            logger.error(f"Error generating AI response: {e}")
-            return f"Error generating response: {str(e)}"
+            error_str = str(e).lower()
+            logger.error(
+                f"Error generating AI response: {e} "
+                f"[provider={self.provider}, model={self._model_name}]"
+            )
+
+            # Return sanitized error messages
+            if "api key" in error_str or "authentication" in error_str or "unauthorized" in error_str:
+                return "AI service authentication failed. Please contact an administrator."
+            elif "rate limit" in error_str or "rate_limit" in error_str:
+                return "AI service rate limit exceeded. Please try again in a moment."
+            elif "quota" in error_str:
+                return "AI service quota exceeded. Please contact an administrator."
+            else:
+                return f"Error generating response ({type(e).__name__}). Please try again."
 
     async def generate_structured_response(
         self,

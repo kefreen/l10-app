@@ -1,8 +1,10 @@
 import time
-from typing import Any, Dict, List, Optional
+from collections import defaultdict
+from datetime import datetime, timedelta
+from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, HTTPException, Query, status
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -11,6 +13,7 @@ from app.api.deps import CurrentUser, DBSession
 from app.agents.analytics_agent import AnalyticsAgent
 from app.agents.base_agent import BaseAgent, observability
 from app.agents.facilitator_agent import FacilitatorAgent
+from app.agents.followup_agent import FollowupAgent
 from app.agents.notes_agent import NotesAgent
 from app.models.agent_config import AgentConfig
 from app.models.meeting import Meeting
@@ -25,8 +28,33 @@ AGENT_CLASSES = {
     "facilitator": FacilitatorAgent,
     "notes": NotesAgent,
     "analytics": AnalyticsAgent,
-    "suggestions": AnalyticsAgent,
+    "followup": FollowupAgent,
 }
+
+
+class _RateLimiter:
+    """Simple in-memory rate limiter."""
+
+    def __init__(self, max_requests: int, window_seconds: int):
+        self.max_requests = max_requests
+        self.window_seconds = window_seconds
+        self._requests: Dict[int, List[datetime]] = defaultdict(list)
+
+    def is_allowed(self, user_id: int) -> Tuple[bool, int]:
+        now = datetime.utcnow()
+        cutoff = now - timedelta(seconds=self.window_seconds)
+        self._requests[user_id] = [
+            ts for ts in self._requests[user_id] if ts > cutoff
+        ]
+        remaining = self.max_requests - len(self._requests[user_id])
+        if remaining <= 0:
+            return False, 0
+        self._requests[user_id].append(now)
+        return True, remaining - 1
+
+
+# 10 test requests per user per 5 minutes
+_test_rate_limiter = _RateLimiter(max_requests=10, window_seconds=300)
 
 
 async def _get_agent_with_config(
@@ -35,11 +63,8 @@ async def _get_agent_with_config(
     provider_override: Optional[str] = None,
 ):
     """Load AgentConfig from DB and instantiate the appropriate agent."""
-    # Map 'suggestions' to 'analytics' for config lookup
-    config_type = "analytics" if agent_type == "suggestions" else agent_type
-
     result = await db.execute(
-        select(AgentConfig).where(AgentConfig.agent_type == config_type)
+        select(AgentConfig).where(AgentConfig.agent_type == agent_type)
     )
     config = result.scalar_one_or_none()
 
@@ -81,18 +106,18 @@ async def get_ai_status(
 
 
 class AnalyzeMetricsRequest(BaseModel):
-    team_id: int
-    weeks: int = 13
+    team_id: int = Field(..., gt=0)
+    weeks: int = Field(13, ge=1, le=52)
 
 
 class SuggestIssuesRequest(BaseModel):
-    team_id: int
+    team_id: int = Field(..., gt=0)
 
 
 class IDSGuidanceRequest(BaseModel):
-    issue_title: str
-    issue_description: str
-    phase: str  # "identify", "discuss", "solve"
+    issue_title: str = Field(..., min_length=1, max_length=200)
+    issue_description: str = Field(..., min_length=1, max_length=2000)
+    phase: str = Field(..., pattern=r"^(identify|discuss|solve)$")
 
 
 @router.post("/analyze-metrics")
@@ -284,12 +309,6 @@ async def get_ids_guidance(
     """Get AI guidance for IDS process."""
     _check_ai_availability()
 
-    if request.phase not in ["identify", "discuss", "solve"]:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Phase must be 'identify', 'discuss', or 'solve'",
-        )
-
     facilitator = await _get_agent_with_config(db, "facilitator")
     guidance = await facilitator.guide_ids_process(
         request.issue_title,
@@ -337,8 +356,8 @@ async def get_section_intro(
 
 
 class TestAgentRequest(BaseModel):
-    agent_type: str  # "facilitator", "notes", "analytics", "suggestions"
-    provider: Optional[str] = None  # "anthropic", "openai", "gemini" - uses default if not specified
+    agent_type: str = Field(..., pattern=r"^(facilitator|notes|analytics|followup)$")
+    provider: Optional[str] = Field(None, pattern=r"^(anthropic|openai|gemini)$")
 
 
 class TestAgentResponse(BaseModel):
@@ -357,18 +376,18 @@ async def test_agent(
     current_user: CurrentUser,
     request: TestAgentRequest,
 ) -> Dict[str, Any]:
-    """Test an AI agent and record observability data."""
+    """Test an AI agent and record observability data. Rate limited: 10/5min per user."""
+    # Rate limit check
+    allowed, remaining = _test_rate_limiter.is_allowed(current_user.id)
+    if not allowed:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Rate limit exceeded. Maximum 10 agent tests per 5 minutes.",
+        )
+
     start_time = time.time()
     provider = request.provider
     agent_type = request.agent_type
-
-    # Validate agent type
-    valid_agents = ["facilitator", "notes", "analytics", "suggestions"]
-    if agent_type not in valid_agents:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Invalid agent type. Must be one of: {valid_agents}",
-        )
 
     # Check provider availability if specified
     if provider:
@@ -428,20 +447,13 @@ async def test_agent(
                     ],
                 }
             ]
-            response_text = await agent.analyze_scorecards(test_scorecard_data, 4)
+            result = await agent.analyze_scorecards(test_scorecard_data, 4)
+            response_text = str(result)
 
-        elif agent_type == "suggestions":
-            test_data = {
-                "scorecards": [{"name": "Revenue", "target": 1000, "recent_on_track": 2}],
-                "rocks": [{"title": "Launch Product", "status": "on_track", "completion": 75}],
-                "todos": [],
-            }
-            suggestions = await agent.suggest_issues(
-                test_data["scorecards"],
-                test_data["rocks"],
-                test_data["todos"],
+        elif agent_type == "followup":
+            response_text = await agent.generate_response(
+                "Generate a test weekly summary for a team with 3 pending to-dos and 1 at-risk rock.",
             )
-            response_text = str(suggestions)
 
         elapsed_ms = (time.time() - start_time) * 1000
 
