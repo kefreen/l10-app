@@ -176,7 +176,11 @@ async def reset_password(
             detail="Invalid or expired reset token",
         )
 
-    if not user.reset_token_expires or user.reset_token_expires < datetime.now(timezone.utc):
+    expires = user.reset_token_expires
+    # Normalize timezone-naive datetimes (e.g. from SQLite) to UTC
+    if expires and expires.tzinfo is None:
+        expires = expires.replace(tzinfo=timezone.utc)
+    if not expires or expires < datetime.now(timezone.utc):
         # Clear expired token
         user.reset_token = None
         user.reset_token_expires = None
