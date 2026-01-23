@@ -160,6 +160,31 @@ export interface Headline {
   updated_at: string;
 }
 
+// Agent Config types
+export interface AgentConfigResponse {
+  id: number;
+  agent_type: string;
+  display_name: string;
+  description: string;
+  system_prompt: string;
+  provider: string;
+  model: string;
+  temperature: number;
+  max_tokens: number;
+  is_active: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AgentConfigUpdate {
+  system_prompt?: string;
+  provider?: string;
+  model?: string;
+  temperature?: number;
+  max_tokens?: number;
+  is_active?: boolean;
+}
+
 // Auth types
 export interface LoginCredentials {
   email: string;

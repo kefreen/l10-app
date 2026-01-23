@@ -6,7 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.v1.router import api_router
 from app.core.config import settings
-from app.db.init_db import init_db
+from app.db.init_db import init_db, seed_agent_configs
 from app.websocket.meeting_ws import router as meeting_ws_router
 
 
@@ -15,6 +15,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     """Application lifespan handler for startup and shutdown events."""
     # Startup
     await init_db()
+    await seed_agent_configs()
     yield
     # Shutdown (cleanup if needed)
 

@@ -4,6 +4,7 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, HTTPException, Query, status
 from pydantic import BaseModel
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.api.deps import CurrentUser, DBSession
@@ -11,12 +12,50 @@ from app.agents.analytics_agent import AnalyticsAgent
 from app.agents.base_agent import BaseAgent, observability
 from app.agents.facilitator_agent import FacilitatorAgent
 from app.agents.notes_agent import NotesAgent
+from app.models.agent_config import AgentConfig
 from app.models.meeting import Meeting
 from app.models.scorecard import Scorecard, ScorecardEntry
 from app.models.rock import Rock
 from app.models.issue import Issue
 
 router = APIRouter()
+
+
+AGENT_CLASSES = {
+    "facilitator": FacilitatorAgent,
+    "notes": NotesAgent,
+    "analytics": AnalyticsAgent,
+    "suggestions": AnalyticsAgent,
+}
+
+
+async def _get_agent_with_config(
+    db: AsyncSession,
+    agent_type: str,
+    provider_override: Optional[str] = None,
+):
+    """Load AgentConfig from DB and instantiate the appropriate agent."""
+    # Map 'suggestions' to 'analytics' for config lookup
+    config_type = "analytics" if agent_type == "suggestions" else agent_type
+
+    result = await db.execute(
+        select(AgentConfig).where(AgentConfig.agent_type == config_type)
+    )
+    config = result.scalar_one_or_none()
+
+    agent_cls = AGENT_CLASSES.get(agent_type)
+    if not agent_cls:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Unknown agent type: {agent_type}",
+        )
+
+    if config and not provider_override:
+        return agent_cls(config=config)
+    elif provider_override:
+        return agent_cls(provider=provider_override)
+    else:
+        return agent_cls()
 
 
 def _check_ai_availability() -> None:
@@ -98,7 +137,7 @@ async def analyze_metrics(
             }
         )
 
-    analytics = AnalyticsAgent()
+    analytics = await _get_agent_with_config(db, "analytics")
     analysis = await analytics.analyze_scorecards(scorecard_data, request.weeks)
 
     return {
@@ -162,7 +201,7 @@ async def suggest_issues(
     # Note: Using empty todo data since we'd need to query it separately
     todo_data: List[Dict[str, Any]] = []
 
-    analytics = AnalyticsAgent()
+    analytics = await _get_agent_with_config(db, "analytics")
     suggestions = await analytics.suggest_issues(scorecard_data, rock_data, todo_data)
 
     return {
@@ -221,7 +260,7 @@ async def get_meeting_summary(
         ],
     }
 
-    notes_agent = NotesAgent()
+    notes_agent = await _get_agent_with_config(db, "notes")
     summary = await notes_agent.generate_meeting_summary(meeting_data)
 
     # Save to meeting if not already set
@@ -238,6 +277,7 @@ async def get_meeting_summary(
 
 @router.post("/ids-guidance")
 async def get_ids_guidance(
+    db: DBSession,
     current_user: CurrentUser,
     request: IDSGuidanceRequest,
 ) -> Dict[str, str]:
@@ -250,7 +290,7 @@ async def get_ids_guidance(
             detail="Phase must be 'identify', 'discuss', or 'solve'",
         )
 
-    facilitator = FacilitatorAgent()
+    facilitator = await _get_agent_with_config(db, "facilitator")
     guidance = await facilitator.guide_ids_process(
         request.issue_title,
         request.issue_description,
@@ -265,6 +305,7 @@ async def get_ids_guidance(
 
 @router.get("/section-intro/{section}")
 async def get_section_intro(
+    db: DBSession,
     current_user: CurrentUser,
     section: str,
 ) -> Dict[str, str]:
@@ -281,7 +322,7 @@ async def get_section_intro(
             detail=f"Invalid section: {section}",
         )
 
-    facilitator = FacilitatorAgent()
+    facilitator = await _get_agent_with_config(db, "facilitator")
     intro = await facilitator.get_section_intro(section_type)
 
     return {
@@ -352,9 +393,9 @@ async def test_agent(
 
     try:
         response_text = ""
+        agent = await _get_agent_with_config(db, agent_type, provider_override=provider)
 
         if agent_type == "facilitator":
-            agent = FacilitatorAgent(provider=provider)
             response_text = await agent.guide_ids_process(
                 "Test Issue",
                 "This is a test issue for validating the facilitator agent.",
@@ -362,7 +403,6 @@ async def test_agent(
             )
 
         elif agent_type == "notes":
-            agent = NotesAgent(provider=provider)
             test_meeting_data = {
                 "date": "2024-01-15",
                 "team_name": "Test Team",
@@ -376,7 +416,6 @@ async def test_agent(
             response_text = await agent.generate_meeting_summary(test_meeting_data)
 
         elif agent_type == "analytics":
-            agent = AnalyticsAgent(provider=provider)
             test_scorecard_data = [
                 {
                     "name": "Weekly Sales",
@@ -392,7 +431,6 @@ async def test_agent(
             response_text = await agent.analyze_scorecards(test_scorecard_data, 4)
 
         elif agent_type == "suggestions":
-            agent = AnalyticsAgent(provider=provider)
             test_data = {
                 "scorecards": [{"name": "Revenue", "target": 1000, "recent_on_track": 2}],
                 "rocks": [{"title": "Launch Product", "status": "on_track", "completion": 75}],

@@ -1,11 +1,21 @@
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, TYPE_CHECKING
 
 from app.agents.base_agent import BaseAgent
+
+if TYPE_CHECKING:
+    from app.models.agent_config import AgentConfig
 
 
 class NotesAgent(BaseAgent):
     """AI agent that generates meeting notes and summaries."""
+
+    def __init__(
+        self,
+        provider: Optional[str] = None,
+        config: Optional["AgentConfig"] = None,
+    ) -> None:
+        super().__init__(provider=provider, config=config)
 
     @property
     def system_prompt(self) -> str:

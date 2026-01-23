@@ -1,11 +1,21 @@
-from typing import Any, Dict
+from typing import Any, Dict, Optional, TYPE_CHECKING
 
 from app.agents.base_agent import BaseAgent
 from app.models.meeting import SectionType
 
+if TYPE_CHECKING:
+    from app.models.agent_config import AgentConfig
+
 
 class FacilitatorAgent(BaseAgent):
     """AI agent that facilitates L10 meetings."""
+
+    def __init__(
+        self,
+        provider: Optional[str] = None,
+        config: Optional["AgentConfig"] = None,
+    ) -> None:
+        super().__init__(provider=provider, config=config)
 
     @property
     def system_prompt(self) -> str:

@@ -8,6 +8,7 @@ from app.models.rock import Rock
 from app.models.issue import Issue
 from app.models.todo import Todo
 from app.models.headline import Headline
+from app.models.agent_config import AgentConfig
 
 __all__ = [
     "Organization",
@@ -21,4 +22,5 @@ __all__ = [
     "Issue",
     "Todo",
     "Headline",
+    "AgentConfig",
 ]

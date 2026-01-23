@@ -1,6 +1,7 @@
 from fastapi import APIRouter
 
 from app.api.v1.endpoints import (
+    agent_configs,
     ai,
     auth,
     headlines,
@@ -37,6 +38,9 @@ api_router.include_router(headlines.router, tags=["headlines"])
 
 # AI endpoints
 api_router.include_router(ai.router, prefix="/ai", tags=["ai"])
+
+# Agent configuration endpoints
+api_router.include_router(agent_configs.router, prefix="/agent-configs", tags=["agent-configs"])
 
 # Observability endpoints
 api_router.include_router(observability.router, prefix="/observability", tags=["observability"])

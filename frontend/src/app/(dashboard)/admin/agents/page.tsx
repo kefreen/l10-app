@@ -2,7 +2,6 @@
 
 import { useState, useEffect } from 'react';
 import {
-  Bot,
   Loader2,
   AlertCircle,
   CheckCircle2,
@@ -20,10 +19,14 @@ import {
   Trash2,
   ChevronDown,
   ChevronUp,
+  X,
+  RotateCcw,
+  Save,
 } from 'lucide-react';
 import { api } from '@/lib/api';
-import { cn, formatDate } from '@/lib/utils';
+import { cn } from '@/lib/utils';
 import { toast } from 'sonner';
+import type { AgentConfigResponse, AgentConfigUpdate } from '@/types';
 
 interface AIStatus {
   configured_provider: string;
@@ -81,6 +84,12 @@ const PROVIDERS = [
   { id: 'gemini', name: 'Google Gemini', icon: '🔵' },
 ];
 
+const MODEL_OPTIONS: Record<string, string[]> = {
+  anthropic: ['claude-3-5-sonnet-20241022', 'claude-3-opus-20240229', 'claude-3-haiku-20240307'],
+  openai: ['gpt-4-turbo-preview', 'gpt-4o', 'gpt-4o-mini', 'gpt-3.5-turbo'],
+  gemini: ['gemini-1.5-pro', 'gemini-1.5-flash', 'gemini-pro'],
+};
+
 const agents: Agent[] = [
   {
     id: 'facilitator',
@@ -122,16 +131,16 @@ const agents: Agent[] = [
     ],
   },
   {
-    id: 'suggestions',
-    name: 'Issue Suggestions',
-    description: 'Suggests potential issues based on data analysis.',
+    id: 'followup',
+    name: 'Follow-up Agent',
+    description: 'Handles follow-ups, reminders, and priority suggestions.',
     icon: Lightbulb,
     color: 'orange',
     capabilities: [
-      'Pattern recognition',
-      'Proactive issue identification',
-      'Risk assessment',
-      'Improvement suggestions',
+      'To-do reminders',
+      'Rock status alerts',
+      'Meeting preparation',
+      'Weekly digest generation',
     ],
   },
 ];
@@ -148,15 +157,21 @@ export default function AgentsPage() {
   const [agentTestResults, setAgentTestResults] = useState<
     Record<string, { success: boolean; message: string; provider: string; time: number }>
   >({});
+  const [agentConfigs, setAgentConfigs] = useState<Record<string, AgentConfigResponse>>({});
+  const [configModalAgent, setConfigModalAgent] = useState<string | null>(null);
+  const [configForm, setConfigForm] = useState<AgentConfigUpdate>({});
+  const [isSavingConfig, setIsSavingConfig] = useState(false);
+  const [isResetting, setIsResetting] = useState(false);
 
   const fetchData = async () => {
     try {
       setIsLoading(true);
-      const [statusData, providersData, resultsData, statsData] = await Promise.all([
+      const [statusData, providersData, resultsData, statsData, configsData] = await Promise.all([
         api.getAIStatus(),
         api.getAIProviders(),
         api.getAgentObservabilityResults(20),
         api.getAgentObservabilityStats(),
+        api.getAgentConfigs().catch(() => [] as AgentConfigResponse[]),
       ]);
       setAiStatus(statusData);
       setProviders(providersData);
@@ -165,6 +180,11 @@ export default function AgentsPage() {
       if (!selectedProvider && providersData.default_provider) {
         setSelectedProvider(providersData.default_provider);
       }
+      const configMap: Record<string, AgentConfigResponse> = {};
+      configsData.forEach((c) => {
+        configMap[c.agent_type] = c;
+      });
+      setAgentConfigs(configMap);
     } catch (err) {
       console.error('Failed to fetch AI data:', err);
       toast.error('Failed to load AI status');
@@ -185,7 +205,9 @@ export default function AgentsPage() {
 
     setTestingAgent(agentId);
     try {
-      const result = await api.testAgent(agentId, selectedProvider);
+      // Map 'followup' to 'suggestions' for the test API (which expects the old agent types)
+      const testAgentType = agentId === 'followup' ? 'suggestions' : agentId;
+      const result = await api.testAgent(testAgentType, selectedProvider);
       setAgentTestResults((prev) => ({
         ...prev,
         [agentId]: {
@@ -237,6 +259,65 @@ export default function AgentsPage() {
       toast.success('Observability data cleared');
     } catch {
       toast.error('Failed to clear observability data');
+    }
+  };
+
+  const openConfigModal = (agentId: string) => {
+    const config = agentConfigs[agentId];
+    if (config) {
+      setConfigForm({
+        system_prompt: config.system_prompt,
+        provider: config.provider,
+        model: config.model,
+        temperature: config.temperature,
+        max_tokens: config.max_tokens,
+        is_active: config.is_active,
+      });
+    }
+    setConfigModalAgent(agentId);
+  };
+
+  const closeConfigModal = () => {
+    setConfigModalAgent(null);
+    setConfigForm({});
+  };
+
+  const saveConfig = async () => {
+    if (!configModalAgent) return;
+    setIsSavingConfig(true);
+    try {
+      const updated = await api.updateAgentConfig(configModalAgent, configForm);
+      setAgentConfigs((prev) => ({ ...prev, [configModalAgent]: updated }));
+      toast.success('Agent configuration saved');
+      closeConfigModal();
+    } catch (err) {
+      console.error('Failed to save config:', err);
+      toast.error('Failed to save configuration');
+    } finally {
+      setIsSavingConfig(false);
+    }
+  };
+
+  const resetConfig = async () => {
+    if (!configModalAgent) return;
+    setIsResetting(true);
+    try {
+      const reset = await api.resetAgentConfig(configModalAgent);
+      setAgentConfigs((prev) => ({ ...prev, [configModalAgent]: reset }));
+      setConfigForm({
+        system_prompt: reset.system_prompt,
+        provider: reset.provider,
+        model: reset.model,
+        temperature: reset.temperature,
+        max_tokens: reset.max_tokens,
+        is_active: reset.is_active,
+      });
+      toast.success('Agent configuration reset to defaults');
+    } catch (err) {
+      console.error('Failed to reset config:', err);
+      toast.error('Failed to reset configuration');
+    } finally {
+      setIsResetting(false);
     }
   };
 
@@ -465,6 +546,7 @@ export default function AgentsPage() {
           const AgentIcon = agent.icon;
           const result = agentTestResults[agent.id];
           const isTesting = testingAgent === agent.id;
+          const config = agentConfigs[agent.id];
 
           return (
             <div key={agent.id} className="card">
@@ -473,8 +555,33 @@ export default function AgentsPage() {
                   <AgentIcon className={cn('w-6 h-6', colors.text)} />
                 </div>
                 <div className="flex-1">
-                  <h4 className="font-semibold text-gray-900">{agent.name}</h4>
+                  <div className="flex items-center justify-between">
+                    <h4 className="font-semibold text-gray-900">{agent.name}</h4>
+                    {config && (
+                      <div className="flex items-center gap-2">
+                        {!config.is_active && (
+                          <span className="px-2 py-0.5 bg-gray-100 text-gray-500 rounded-full text-xs">
+                            Inactive
+                          </span>
+                        )}
+                        <button
+                          onClick={() => openConfigModal(agent.id)}
+                          className="p-1.5 rounded-lg hover:bg-gray-100 text-gray-400 hover:text-gray-600 transition-colors"
+                          title="Configure agent"
+                        >
+                          <Settings className="w-4 h-4" />
+                        </button>
+                      </div>
+                    )}
+                  </div>
                   <p className="text-sm text-gray-600">{agent.description}</p>
+                  {config && (
+                    <div className="mt-1 flex items-center gap-2 text-xs text-gray-400">
+                      <span className="capitalize">{config.provider}</span>
+                      <span>-</span>
+                      <span>{config.model}</span>
+                    </div>
+                  )}
                 </div>
               </div>
 
@@ -607,6 +714,185 @@ export default function AgentsPage() {
           </div>
         </div>
       </div>
+
+      {/* Configuration Modal */}
+      {configModalAgent && agentConfigs[configModalAgent] && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center">
+          <div className="fixed inset-0 bg-black/50" onClick={closeConfigModal} />
+          <div className="relative bg-white rounded-2xl shadow-xl w-full max-w-2xl max-h-[90vh] overflow-y-auto mx-4">
+            <div className="sticky top-0 bg-white border-b px-6 py-4 rounded-t-2xl flex items-center justify-between">
+              <div>
+                <h3 className="text-lg font-semibold text-gray-900">
+                  Configure {agentConfigs[configModalAgent].display_name}
+                </h3>
+                <p className="text-sm text-gray-500">
+                  Customize the agent&apos;s behavior, model, and parameters
+                </p>
+              </div>
+              <button
+                onClick={closeConfigModal}
+                className="p-2 rounded-lg hover:bg-gray-100 text-gray-400"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-6 space-y-6">
+              {/* Active Toggle */}
+              <div className="flex items-center justify-between">
+                <div>
+                  <label className="text-sm font-medium text-gray-700">Active</label>
+                  <p className="text-xs text-gray-500">Enable or disable this agent</p>
+                </div>
+                <button
+                  onClick={() =>
+                    setConfigForm((prev) => ({ ...prev, is_active: !prev.is_active }))
+                  }
+                  className={cn(
+                    'relative inline-flex h-6 w-11 items-center rounded-full transition-colors',
+                    configForm.is_active ? 'bg-primary-600' : 'bg-gray-300'
+                  )}
+                >
+                  <span
+                    className={cn(
+                      'inline-block h-4 w-4 transform rounded-full bg-white transition-transform',
+                      configForm.is_active ? 'translate-x-6' : 'translate-x-1'
+                    )}
+                  />
+                </button>
+              </div>
+
+              {/* Provider */}
+              <div>
+                <label className="block text-sm font-medium text-gray-700 mb-1">Provider</label>
+                <select
+                  value={configForm.provider || ''}
+                  onChange={(e) =>
+                    setConfigForm((prev) => ({
+                      ...prev,
+                      provider: e.target.value,
+                      model: MODEL_OPTIONS[e.target.value]?.[0] || prev.model,
+                    }))
+                  }
+                  className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-primary-500 focus:border-primary-500"
+                >
+                  <option value="anthropic">Anthropic (Claude)</option>
+                  <option value="openai">OpenAI (GPT)</option>
+                  <option value="gemini">Google (Gemini)</option>
+                </select>
+              </div>
+
+              {/* Model */}
+              <div>
+                <label className="block text-sm font-medium text-gray-700 mb-1">Model</label>
+                <select
+                  value={configForm.model || ''}
+                  onChange={(e) => setConfigForm((prev) => ({ ...prev, model: e.target.value }))}
+                  className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-primary-500 focus:border-primary-500"
+                >
+                  {(MODEL_OPTIONS[configForm.provider || 'anthropic'] || []).map((model) => (
+                    <option key={model} value={model}>
+                      {model}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {/* Temperature */}
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="text-sm font-medium text-gray-700">Temperature</label>
+                  <span className="text-sm text-gray-500">{(configForm.temperature ?? 0.7).toFixed(1)}</span>
+                </div>
+                <input
+                  type="range"
+                  min="0"
+                  max="2"
+                  step="0.1"
+                  value={configForm.temperature ?? 0.7}
+                  onChange={(e) =>
+                    setConfigForm((prev) => ({ ...prev, temperature: parseFloat(e.target.value) }))
+                  }
+                  className="w-full h-2 bg-gray-200 rounded-lg appearance-none cursor-pointer accent-primary-600"
+                />
+                <div className="flex justify-between text-xs text-gray-400 mt-1">
+                  <span>Precise (0.0)</span>
+                  <span>Creative (2.0)</span>
+                </div>
+              </div>
+
+              {/* Max Tokens */}
+              <div>
+                <label className="block text-sm font-medium text-gray-700 mb-1">Max Tokens</label>
+                <input
+                  type="number"
+                  min={100}
+                  max={16000}
+                  value={configForm.max_tokens ?? 1024}
+                  onChange={(e) =>
+                    setConfigForm((prev) => ({
+                      ...prev,
+                      max_tokens: Math.min(16000, Math.max(100, parseInt(e.target.value) || 100)),
+                    }))
+                  }
+                  className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-primary-500 focus:border-primary-500"
+                />
+                <p className="text-xs text-gray-400 mt-1">Range: 100 - 16,000</p>
+              </div>
+
+              {/* System Prompt */}
+              <div>
+                <label className="block text-sm font-medium text-gray-700 mb-1">System Prompt</label>
+                <textarea
+                  value={configForm.system_prompt || ''}
+                  onChange={(e) =>
+                    setConfigForm((prev) => ({ ...prev, system_prompt: e.target.value }))
+                  }
+                  rows={10}
+                  className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm font-mono focus:ring-2 focus:ring-primary-500 focus:border-primary-500 resize-y"
+                  placeholder="Enter the system prompt for this agent..."
+                />
+              </div>
+            </div>
+
+            {/* Footer */}
+            <div className="sticky bottom-0 bg-white border-t px-6 py-4 rounded-b-2xl flex items-center justify-between">
+              <button
+                onClick={resetConfig}
+                disabled={isResetting}
+                className="flex items-center gap-2 px-4 py-2 text-sm font-medium text-gray-600 hover:text-gray-800 hover:bg-gray-100 rounded-lg transition-colors"
+              >
+                {isResetting ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <RotateCcw className="w-4 h-4" />
+                )}
+                Reset to Default
+              </button>
+              <div className="flex items-center gap-3">
+                <button
+                  onClick={closeConfigModal}
+                  className="px-4 py-2 text-sm font-medium text-gray-600 hover:bg-gray-100 rounded-lg transition-colors"
+                >
+                  Cancel
+                </button>
+                <button
+                  onClick={saveConfig}
+                  disabled={isSavingConfig}
+                  className="flex items-center gap-2 px-4 py-2 text-sm font-medium text-white bg-primary-600 hover:bg-primary-700 rounded-lg transition-colors disabled:opacity-50"
+                >
+                  {isSavingConfig ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Save className="w-4 h-4" />
+                  )}
+                  Save Changes
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

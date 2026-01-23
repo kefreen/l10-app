@@ -1,20 +1,14 @@
 import logging
 from abc import ABC, abstractmethod
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, TYPE_CHECKING
 
-import anthropic
-import openai
+from langchain_core.messages import HumanMessage, SystemMessage
 
 from app.core.config import settings
 
-# Gemini import - optional
-try:
-    import google.generativeai as genai
-    GEMINI_AVAILABLE = True
-except ImportError:
-    GEMINI_AVAILABLE = False
-    genai = None
+if TYPE_CHECKING:
+    from app.models.agent_config import AgentConfig
 
 logger = logging.getLogger(__name__)
 
@@ -22,6 +16,48 @@ logger = logging.getLogger(__name__)
 class AIServiceUnavailableError(Exception):
     """Raised when AI service is not configured or unavailable."""
     pass
+
+
+def create_chat_model(
+    provider: str,
+    model: str,
+    temperature: float = 0.7,
+    max_tokens: int = 1024,
+):
+    """Factory function to create a LangChain chat model based on provider."""
+    if provider == "anthropic":
+        if not settings.ANTHROPIC_API_KEY:
+            return None
+        from langchain_anthropic import ChatAnthropic
+        return ChatAnthropic(
+            model=model,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            api_key=settings.ANTHROPIC_API_KEY,
+        )
+    elif provider == "openai":
+        if not settings.OPENAI_API_KEY:
+            return None
+        from langchain_openai import ChatOpenAI
+        return ChatOpenAI(
+            model=model,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            api_key=settings.OPENAI_API_KEY,
+        )
+    elif provider == "gemini":
+        if not settings.GOOGLE_API_KEY:
+            return None
+        from langchain_google_genai import ChatGoogleGenerativeAI
+        return ChatGoogleGenerativeAI(
+            model=model,
+            temperature=temperature,
+            max_output_tokens=max_tokens,
+            google_api_key=settings.GOOGLE_API_KEY,
+        )
+    else:
+        logger.warning(f"Unknown provider: {provider}")
+        return None
 
 
 # Global storage for observability data
@@ -128,29 +164,45 @@ observability = AgentObservability()
 
 
 class BaseAgent(ABC):
-    """Base class for AI agents."""
+    """Base class for AI agents using LangChain."""
 
-    def __init__(self, provider: Optional[str] = None) -> None:
-        self.provider = provider or settings.DEFAULT_AI_PROVIDER
-        self._setup_client()
-
-    def _setup_client(self) -> None:
-        """Initialize the AI client based on provider."""
-        if self.provider == "anthropic" and settings.ANTHROPIC_API_KEY:
-            self.client = anthropic.Anthropic(api_key=settings.ANTHROPIC_API_KEY)
-        elif self.provider == "openai" and settings.OPENAI_API_KEY:
-            self.client = openai.OpenAI(api_key=settings.OPENAI_API_KEY)
-        elif self.provider == "gemini" and settings.GOOGLE_API_KEY and GEMINI_AVAILABLE:
-            genai.configure(api_key=settings.GOOGLE_API_KEY)
-            self.client = genai.GenerativeModel(self.model)
+    def __init__(
+        self,
+        provider: Optional[str] = None,
+        config: Optional["AgentConfig"] = None,
+    ) -> None:
+        if config:
+            self.provider = config.provider
+            self._model_name = config.model
+            self._temperature = config.temperature
+            self._max_tokens = config.max_tokens
+            self._config_system_prompt: Optional[str] = config.system_prompt
         else:
-            self.client = None
-            logger.warning(f"No API key configured for provider: {self.provider}")
+            self.provider = provider or settings.DEFAULT_AI_PROVIDER
+            self._model_name = self._default_model()
+            self._temperature = 0.7
+            self._max_tokens = 1024
+            self._config_system_prompt = None
+
+        self.llm = create_chat_model(
+            provider=self.provider,
+            model=self._model_name,
+            temperature=self._temperature,
+            max_tokens=self._max_tokens,
+        )
+
+    def _default_model(self) -> str:
+        """Return the default model name for the current provider."""
+        if self.provider == "anthropic":
+            return "claude-3-5-sonnet-20241022"
+        elif self.provider == "gemini":
+            return "gemini-1.5-pro"
+        return "gpt-4-turbo-preview"
 
     @property
     def is_available(self) -> bool:
         """Check if the AI service is available."""
-        return self.client is not None
+        return self.llm is not None
 
     @classmethod
     def check_availability(cls, provider: Optional[str] = None) -> Dict[str, Any]:
@@ -158,7 +210,7 @@ class BaseAgent(ABC):
         prov = provider or settings.DEFAULT_AI_PROVIDER
         has_anthropic = bool(settings.ANTHROPIC_API_KEY)
         has_openai = bool(settings.OPENAI_API_KEY)
-        has_gemini = bool(settings.GOOGLE_API_KEY) and GEMINI_AVAILABLE
+        has_gemini = bool(settings.GOOGLE_API_KEY)
 
         providers_status = {
             "anthropic": has_anthropic,
@@ -182,17 +234,20 @@ class BaseAgent(ABC):
     @property
     @abstractmethod
     def system_prompt(self) -> str:
-        """Return the system prompt for this agent."""
+        """Return the default system prompt for this agent."""
         pass
 
     @property
+    def effective_system_prompt(self) -> str:
+        """Return the DB-overridden system prompt, or the class default."""
+        if self._config_system_prompt:
+            return self._config_system_prompt
+        return self.system_prompt
+
+    @property
     def model(self) -> str:
-        """Return the model to use for this agent."""
-        if self.provider == "anthropic":
-            return "claude-3-5-sonnet-20241022"
-        elif self.provider == "gemini":
-            return "gemini-1.5-pro"
-        return "gpt-4-turbo-preview"
+        """Return the model being used."""
+        return self._model_name
 
     async def generate_response(
         self,
@@ -200,8 +255,8 @@ class BaseAgent(ABC):
         context: Optional[Dict[str, Any]] = None,
         max_tokens: int = 1024,
     ) -> str:
-        """Generate a response from the AI model."""
-        if not self.client:
+        """Generate a response from the AI model using LangChain."""
+        if not self.llm:
             return "AI service not configured. Please check API keys."
 
         # Build context into message if provided
@@ -211,42 +266,16 @@ class BaseAgent(ABC):
             full_message = f"Context:\n{context_str}\n\nRequest: {user_message}"
 
         try:
-            if self.provider == "anthropic":
-                response = self.client.messages.create(
-                    model=self.model,
-                    max_tokens=max_tokens,
-                    system=self.system_prompt,
-                    messages=[{"role": "user", "content": full_message}],
-                )
-                return response.content[0].text
-
-            elif self.provider == "openai":
-                response = self.client.chat.completions.create(
-                    model=self.model,
-                    max_tokens=max_tokens,
-                    messages=[
-                        {"role": "system", "content": self.system_prompt},
-                        {"role": "user", "content": full_message},
-                    ],
-                )
-                return response.choices[0].message.content or ""
-
-            elif self.provider == "gemini":
-                # For Gemini, combine system prompt with user message
-                combined_prompt = f"{self.system_prompt}\n\n{full_message}"
-                response = self.client.generate_content(
-                    combined_prompt,
-                    generation_config=genai.types.GenerationConfig(
-                        max_output_tokens=max_tokens,
-                    ),
-                )
-                return response.text
+            messages = [
+                SystemMessage(content=self.effective_system_prompt),
+                HumanMessage(content=full_message),
+            ]
+            response = await self.llm.ainvoke(messages)
+            return response.content
 
         except Exception as e:
             logger.error(f"Error generating AI response: {e}")
             return f"Error generating response: {str(e)}"
-
-        return "Unknown AI provider"
 
     async def generate_structured_response(
         self,

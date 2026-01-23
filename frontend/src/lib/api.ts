@@ -1,6 +1,8 @@
 import axios, { AxiosInstance, AxiosError } from 'axios';
 import type {
   ActivityItem,
+  AgentConfigResponse,
+  AgentConfigUpdate,
   AuthTokens,
   Headline,
   Issue,
@@ -595,6 +597,27 @@ class ApiClient {
 
   async clearAgentObservability(): Promise<{ message: string }> {
     const { data } = await this.client.delete('/ai/observability/clear');
+    return data;
+  }
+
+  // Agent Config endpoints
+  async getAgentConfigs(): Promise<AgentConfigResponse[]> {
+    const { data } = await this.client.get<AgentConfigResponse[]>('/agent-configs/');
+    return data;
+  }
+
+  async getAgentConfig(agentType: string): Promise<AgentConfigResponse> {
+    const { data } = await this.client.get<AgentConfigResponse>(`/agent-configs/${agentType}`);
+    return data;
+  }
+
+  async updateAgentConfig(agentType: string, updateData: AgentConfigUpdate): Promise<AgentConfigResponse> {
+    const { data } = await this.client.put<AgentConfigResponse>(`/agent-configs/${agentType}`, updateData);
+    return data;
+  }
+
+  async resetAgentConfig(agentType: string): Promise<AgentConfigResponse> {
+    const { data } = await this.client.post<AgentConfigResponse>(`/agent-configs/reset/${agentType}`);
     return data;
   }
 
